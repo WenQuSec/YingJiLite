@@ -5,7 +5,7 @@ import gzip
 import json
 
 MODULES = ('engine', 'triage', 'report', 'packages', 'memory', 'history',
-           'journal', 'general', 'investigate', 'runtime', 'network')
+           'journal', 'general', 'investigate', 'runtime', 'network', 'correlation', 'timeline')
 
 def main():
     parser = argparse.ArgumentParser()

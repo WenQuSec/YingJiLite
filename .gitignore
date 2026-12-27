@@ -10,3 +10,5 @@ tests/test-output-*/
 payload.bin
 .env
 .env.*
+
+test-output-*/

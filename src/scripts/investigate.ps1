@@ -63,30 +63,33 @@ function Get-IRExtraPersistence {
   }
  }
  foreach($t in Get-ScheduledTask){foreach($a in $t.Actions){if(!$a.ClassId){continue}
-  foreach($b in $bases){$key=$b+'\Classes\CLSID\'+$a.ClassId+'\InprocServer32';foreach($v in @(RegValues $key @() 'Task')){if($v.Name){continue};$v.Name=$t.TaskName;$v.Path=IR-ResolveFile $v.Command;$v.Extra='COM handler '+$a.ClassId+'; Registry='+$key;$v.Location=$t.TaskPath+$t.TaskName;$v.Enabled=([string]$t.State -ne 'Disabled');$v.Principal=$t.Principal.UserId;$v}}
+  foreach($b in $bases){$key=$b+'\Classes\CLSID\'+$a.ClassId+'\InprocServer32';foreach($v in @(RegValues $key @() 'Task')){if($v.Name){continue};$v.Name=$t.TaskName;Set-IRValue $v 'ClassId' ([string]$a.ClassId);$v.Path=IR-ResolveFile $v.Command;$v.Extra='COM handler '+$a.ClassId+'; Registry='+$key;$v.Location=$t.TaskPath+$t.TaskName;$v.Enabled=([string]$t.State -ne 'Disabled');$v.Principal=$t.Principal.UserId;$v}}
  }}
 }
 function Get-IRDeepFiles($raw,[int]$Hours,[string[]]$RootOverride=@()) {
  Initialize-IRFileProbe
  $queues=New-Object 'Collections.Generic.List[object]';$seen=@{};$timer=[Diagnostics.Stopwatch]::StartNew();$dirs=0;$files=0;$heads=0;$scopeCounts=@{};$ownHashes=@{}
  $roots=@($env:ProgramData)
- foreach($u in Get-CimInstance Win32_UserProfile){if($u.LocalPath){$roots+=@(($u.LocalPath+'\AppData\Roaming'),($u.LocalPath+'\AppData\Local'),($u.LocalPath+'\Downloads'),($u.LocalPath+'\Desktop'))}}
+ if(!$RootOverride.Count){
+ foreach($u in Get-CimInstance Win32_UserProfile){if($u.LocalPath -match '^[A-Za-z]:\\'){$roots+=@(($u.LocalPath+'\AppData\Roaming'),($u.LocalPath+'\AppData\Local'),($u.LocalPath+'\Downloads'),($u.LocalPath+'\Desktop'))}}
  $roots+=@(($env:SystemRoot+'\System32'),($env:SystemRoot+'\SysWOW64'),$env:SystemRoot,$env:ProgramFiles,${env:ProgramFiles(x86)})
  foreach($p in @($raw.Persistence.Path)+@($raw.Processes.Path)){if($p -match '^[a-z]:\\'){$roots+=Split-Path $p}}
- if($RootOverride.Count){$roots=$RootOverride}
- foreach($r in $roots|Where-Object {$_}|ForEach-Object {[YingJiFile.Probe]::Canonical($_)}|Select-Object -Unique){$q=New-Object 'Collections.Generic.Queue[object]';$q.Enqueue(@($r,0));$queues.Add(@{Root=$r;Queue=$q});$scopeCounts[$r]=@{Directories=0;Candidates=0;ContentReads=0}}
+ }else{$roots=$RootOverride}
+ foreach($r in $roots|Where-Object {$_ -match '^[A-Za-z]:\\' -and [IO.DriveInfo]::new($_.Substring(0,3)).DriveType -eq 'Fixed'}|ForEach-Object {[YingJiFile.Probe]::Canonical($_)}|Select-Object -Unique){$q=New-Object 'Collections.Generic.Queue[object]';$q.Enqueue(@($r,0));$queues.Add(@{Root=$r;Queue=$q});$scopeCounts[$r]=@{Directories=0;Candidates=0;ContentReads=0}}
  $cut=[datetime]::UtcNow.AddHours(-$Hours)
- $turn=0
- while(@($queues|Where-Object {$_.Queue.Count}).Count -and $dirs -lt 30000 -and $files -lt 40000 -and $timer.Elapsed.TotalSeconds -lt 120){
-  $scope=$queues[$turn%$queues.Count];$turn++;$q=$scope.Queue;if(!$q.Count){continue}
+ $activeRoots=New-Object 'Collections.Generic.Queue[object]'
+ foreach($scope in $queues){$activeRoots.Enqueue($scope)}
+ while($activeRoots.Count -and $dirs -lt 30000 -and $files -lt 40000 -and $timer.Elapsed.TotalSeconds -lt 120){
+  $scope=$activeRoots.Dequeue();$q=$scope.Queue;if(!$q.Count){continue}
+  $activeRoots.Enqueue($scope)
   $item=$q.Dequeue();$dir=[YingJiFile.Probe]::Canonical([string]$item[0]);$depth=[int]$item[1];if($seen.ContainsKey($dir)){continue};$seen[$dir]=$true;$dirs++;$scopeCounts[$scope.Root].Directories++
   if($dir.StartsWith($Output,[StringComparison]::OrdinalIgnoreCase)){continue}
   try{$directoryInfo=New-Object IO.DirectoryInfo($dir);$directoryRecent=($directoryInfo.CreationTimeUtc -ge $cut -or $directoryInfo.LastWriteTimeUtc -ge $cut);$hidden=IR-HiddenParent (Join-Path $dir '__read_only_name__');$children=$directoryInfo.GetFileSystemInfos()}catch{Gap ('深度目录 '+$dir) $_.Exception.Message;continue}
   foreach($f in $children){
-   if($timer.Elapsed.TotalSeconds -ge 120){break}
+   if($timer.Elapsed.TotalSeconds -ge 120 -or $files -ge 40000){break}
    if($f.Attributes -band [IO.FileAttributes]::ReparsePoint){continue}
    if($f -is [IO.DirectoryInfo]){
-    if($depth -lt 10 -and $f.FullName -notmatch '(?i)\\Windows\\(WinSxS|Installer|servicing|assembly|SoftwareDistribution)(\\|$)' -and $f.Name -notin @('node_modules','.git','Cache','CacheStorage','Code Cache','ReportArchive','ReportQueue')){$q.Enqueue(@($f.FullName,$depth+1))};continue
+    if($depth -lt 10 -and $f.FullName -notmatch '(?i)\\Windows\\(WinSxS|Installer|servicing|assembly|SoftwareDistribution)(\\|$)' -and $f.Name -notin @('node_modules','.git','Cache','CacheStorage','Code Cache','ReportArchive','ReportQueue')){$q.Enqueue(@($f.FullName,($depth+1)))};continue
    }
    $recent=($f.CreationTimeUtc -ge $cut -or $f.LastWriteTimeUtc -ge $cut)
    # Only byte-identical embedded scripts in a generated report may be omitted. A modified script or another file in the report directory still gets scanned.
@@ -155,48 +158,128 @@ function Get-IRInvestigationEvidence($raw) {
  return [pscustomobject]@{DeepFiles=$deep;FileScopeCounts=$script:irFileScopeCounts;StaticNetwork=$indicators;ConfigScope='仅异常文件及邻近配置；相邻配置中的地址不能直接归属木马'}
 }
 function Add-IRCaseEvidence($cases,$raw) {
+ # Every view consumes the same verified network records. PID-only, DNS cache
+ # and WFP path-only rows remain in the independent view without an owner.
+ $network=Get-IRIndependentNetwork $raw
+ $byInstance=@{};$byGuid=@{};$events=@{};$children=@{};$configs=@{};$byPath=@{};$verified=@{}
+ $birth=@{};$ambiguous=@{}
+ foreach($n in $network.Rows){
+  if(!$n.IdentityMatched){continue}
+  if($n.ProcessGuid){
+   $id=[string]$n.ProcessGuid
+   if(!$byGuid.ContainsKey($id)){$byGuid[$id]=New-Object 'Collections.Generic.List[object]'}
+   $byGuid[$id].Add($n)
+  }elseif($n.ProcessStartUtc -and $n.Process){
+   $key=@($n.Pid,$n.ProcessStartUtc,$n.Process) -join '|'
+   if(!$byInstance.ContainsKey($key)){$byInstance[$key]=New-Object 'Collections.Generic.List[object]'}
+   $byInstance[$key].Add($n)
+  }
+ }
+ foreach($n in Get-IRVerifiedConnections $raw){
+  $key=@($n.Pid,$n.ProcessStartUtc,$n.ProcessPath) -join '|'
+  if(!$verified.ContainsKey($key)){$verified[$key]=New-Object 'Collections.Generic.List[object]'}
+  $verified[$key].Add($n)
+ }
+ foreach($e in $raw.Events){
+  if($e.Log -notmatch 'Sysmon'){continue}
+  $d=$e.Data
+  $id=IR-EventGuid $e
+  if(!$id){continue}
+  if(!$events.ContainsKey($id)){$events[$id]=New-Object 'Collections.Generic.List[object]'}
+  $events[$id].Add($e)
+  if($e.Id -eq 1){
+   if($d.ParentProcessGuid){$children[[string]$d.ParentProcessGuid]+=@($id)}
+   # Input can be newest-first. Build all creation times before traversing parents.
+   $stamp=if($d.UtcTime){[string]$d.UtcTime}else{[string]$e.TimeUtc}
+   $when=[datetimeoffset]::MinValue
+   if([datetimeoffset]::TryParse($stamp,[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$when)){
+    if($birth.ContainsKey($id) -and $birth[$id] -ne $when){$ambiguous[$id]=$true}
+    $birth[$id]=$when
+   }
+  }
+ }
+ foreach($s in $raw.Persistence){
+  if(!$s){continue}
+  $key=@($s.Kind,$s.Location,$s.Name,$s.Command) -join [char]31
+  $configs[$key]=$s
+ }
+ foreach($ref in IR-References $raw){
+  if(!$ref.Path -or $ref.Kind -in @('Detection','ServiceEvent') -or (IR-SharedHost $ref.Path)){continue}
+  $key=@($ref.Kind,$ref.Location,$ref.Name,$ref.Command) -join [char]31
+  if($configs.ContainsKey($key)){$byPath[[string]$ref.Path]+=@($key)}
+ }
  foreach($c in $cases){
-  $paths=@($c.Target)+@($c.Files.Path)+@($c.AbnormalFiles.Path);$paths=@($paths|Where-Object {$_}|Select-Object -Unique)
-  $refs=@(IR-References $raw|Where-Object {$_.Path -in $paths -and !($c.RuntimeCase -and (IR-SharedHost $_.Path))})
-  $persist=@($raw.Persistence|Where-Object {$s=$_;@($refs|Where-Object {$_.Kind -eq $s.Kind -and $_.Location -eq $s.Location -and $_.Name -eq $s.Name}).Count})
-  foreach($p in $persist){if(!@($c.Persistence|Where-Object {$_.Location -eq $p.Location -and $_.Name -eq $p.Name -and $_.Kind -eq $p.Kind}).Count){$c.Persistence+=@($p)}}
-  $guids=@{};foreach($guid in $c.ProcessGuids){if($guid){$guids[[string]$guid]=$true}};$history=New-Object 'Collections.Generic.List[object]';$nets=New-Object 'Collections.Generic.List[object]';$files=New-Object 'Collections.Generic.List[object]';$regs=New-Object 'Collections.Generic.List[object]'
-  $sys=@($raw.Events|Where-Object {$_.Log -match 'Sysmon'}|Sort-Object TimeUtc)
-  foreach($e in $sys){$d=$e.Data
-   if(!$c.RuntimeCase -and (($d.Image -in $paths -and !(IR-SharedHost ([string]$d.Image))) -or ($e.Id -eq 7 -and $d.ImageLoaded -in $paths))){if($d.ProcessGuid){$guids[[string]$d.ProcessGuid]=$true}}
-   if(!$c.RuntimeCase -and $e.Id -eq 8 -and $d.SourceImage -in $paths -and $d.TargetProcessGUID){$guids[[string]$d.TargetProcessGUID]=$true}
+  if(!$c){continue}
+  $historical=[bool]($c.HistoricalOnly -or $c.ContextOnly)
+  $paths=@(@($c.Target)+@($c.Files.Path)+@($c.AbnormalFiles.Path)|Where-Object {$_ -and !(IR-SharedHost $_)}|Select-Object -Unique)
+  $history=New-Object 'Collections.Generic.List[object]';$nets=New-Object 'Collections.Generic.List[object]';$files=New-Object 'Collections.Generic.List[object]';$regs=New-Object 'Collections.Generic.List[object]'
+  $conns=New-Object 'Collections.Generic.List[object]'
+  if(!$historical){
+   # Preserve exact matches produced by the rule engine. Never infer a task
+   # from its interpreter, including during this second enrichment pass.
+   $existing=@{}
+   foreach($s in $c.Persistence){if($s){$existing[(@($s.Kind,$s.Location,$s.Name,$s.Command) -join [char]31)]=$true}}
+   foreach($path in $paths){
+    foreach($key in $byPath[[string]$path]){
+     if(!$existing.ContainsKey($key)){$c.Persistence+=@($configs[$key]);$existing[$key]=$true}
+    }
+   }
+   $seenInstance=@{}
+   foreach($p in $c.Processes){
+    if(!$p.StartUtc -or !$p.Path){continue}
+    $key=@($p.Pid,$p.StartUtc,$p.Path) -join '|'
+    if($seenInstance.ContainsKey($key)){continue};$seenInstance[$key]=$true
+    foreach($n in $byInstance[$key]){$nets.Add($n)}
+    foreach($n in $verified[$key]){$conns.Add($n)}
+   }
   }
-  # Explicit ProcessGuid edges only. Time proximity and old PID alone never create an attack chain.
-  for($depth=0;$depth -lt 3;$depth++){foreach($e in $sys|Where-Object Id -eq 1){$d=$e.Data;if($d.ParentProcessGuid -and $guids.ContainsKey([string]$d.ParentProcessGuid) -and $d.ProcessGuid){$guids[[string]$d.ProcessGuid]=$true}}}
-  foreach($e in $sys){$d=$e.Data;$proof=$e.Log+'#'+$e.RecordId;$owned=($d.ProcessGuid -and $guids.ContainsKey([string]$d.ProcessGuid))
-   if(!$owned){continue};$history.Add($e)
-   if($e.Id -eq 3){$nets.Add([pscustomobject]@{Value=($d.DestinationIp+':'+$d.DestinationPort);Domain=$d.DestinationHostname;Source=$proof;TimeUtc=$e.TimeUtc;Process=$d.Image;Identity=$d.ProcessGuid;Kind='Sysmon连接记录';Assessment='关联实例曾发生连接；未直接定性C2'})}
-   if($e.Id -eq 22){$nets.Add([pscustomobject]@{Value=$d.QueryName;Domain=$d.QueryName;Source=$proof;TimeUtc=$e.TimeUtc;Process=$d.Image;Identity=$d.ProcessGuid;Kind='进程DNS查询';Assessment=('查询状态='+$d.QueryStatus+'; 结果='+$d.QueryResults+'；查询不等于连接')})}
-   if($e.Id -eq 11){$files.Add([pscustomobject]@{Path=$d.TargetFilename;Source=$proof;TimeUtc=$e.TimeUtc;Process=$d.Image;Identity=$d.ProcessGuid;Relation='关联实例写入；内容是否恶意待核实'})}
-   if($e.Id -in @(12,13,14)){$regs.Add([pscustomobject]@{Location=$d.TargetObject;Value=$d.Details;Source=$proof;TimeUtc=$e.TimeUtc;Process=$d.Image;Identity=$d.ProcessGuid;Relation='关联实例注册表操作；不是所有写入都用于持久化'})}
+  $c|Add-Member Connections $conns.ToArray() -Force
+  $guids=@{}
+  foreach($id in $c.ProcessGuids){if($id -and ([string]$id).Trim('{}') -ne [guid]::Empty.ToString()){$guids[[string]$id]=$true}}
+  if(!$c.IdentityScoped -or (!$guids.Count -and $historical)){
+   foreach($e in $c.HistoryEvents){
+    if($e.Log -notmatch 'Sysmon'){continue}
+    $id=IR-EventGuid $e
+    if($id){$guids[$id]=$true}
+   }
   }
-  $networkRows=if($c.RuntimeCase){@($c.Connections)}else{@($raw.TCP)}
-  foreach($p in $c.Processes){foreach($n in $networkRows|Where-Object {$_.Pid -eq $p.Pid -and $_.RemoteAddress -notin @('0.0.0.0','::','127.0.0.1','::1') -and $_.State -notin @('Listen','Bound')}){
-   $names=@($raw.DNS|Where-Object Data -eq $n.RemoteAddress|ForEach-Object {$_.Entry}|Select-Object -Unique)
-   $nets.Add([pscustomobject]@{Value=($n.RemoteAddress+':'+$n.RemotePort);Domain=($names -join ', ');Source=if($n.Source){$n.Source}else{'TCP快照'};TimeUtc=if($n.TimeUtc){$n.TimeUtc}else{$raw.Host.TimeUtc};Process=$p.Path;Identity=('PID='+$p.Pid+' Start='+$p.StartUtc);Kind=[string]$n.State;Assessment=('连接/尝试记录；操作状态='+$n.Status+'；DNS缓存同IP映射不证明此进程查询该域名')})
-  }}
-  foreach($e in $raw.Runtime.NetworkObservation.DNSEvents|Where-Object {$_ -and $_.Id -in @(3006,3008)}){
-   $di=Resolve-IRDNSIdentity $e $raw.Runtime.NetworkObservation
-   if(!$di.IdentityMatched){continue}
-   $owners=@($c.Processes|Where-Object {[string]$_.Pid -eq [string]$di.Pid -and [datetimeoffset]$_.StartUtc -eq [datetimeoffset]$di.StartUtc -and $_.Path -eq $di.Path})
-   if($owners.Count){$nets.Add([pscustomobject]@{Value=$e.Data.QueryName;Domain=$e.Data.QueryName;Source=('DNS ETW#'+$e.RecordId+' EventID='+$e.Id);TimeUtc=$e.TimeUtc;Process=$di.Path;Identity=('PID='+$di.Pid+' Start='+$di.StartUtc);Kind='进程DNS查询';Assessment=('状态='+$e.Data.QueryStatus+'；结果='+$e.Data.QueryResults+'；本窗口同类次数='+$(if($e.Count){$e.Count}else{1})+'；查询时间与该进程启动实例复核一致；查询不证明成功连接，不把DNS服务器当C2')})}
+  # Follow explicit parent GUID links only. One breadth-first wave per level.
+  $front=@($guids.Keys)
+  for($level=0;$level -lt 3 -and $front.Count;$level++){
+   $next=New-Object 'Collections.Generic.List[string]'
+   foreach($id in $front){
+    foreach($child in $children[$id]){
+     if($ambiguous[$id] -or $ambiguous[$child]){continue}
+     if($birth.ContainsKey($id) -and $birth.ContainsKey($child) -and $birth[$child] -lt $birth[$id]){continue}
+     if(!$guids.ContainsKey($child)){$guids[$child]=$true;$next.Add($child)}
+    }
+   }
+   $front=$next.ToArray()
   }
-  foreach($e in $raw.Events|Where-Object {$_.Log -eq 'Security' -and $_.Id -in @(5156,5157)}){
-   $d=$e.Data;$app=[string]$d.Application
-   # Device paths cannot be silently equated with drive paths. Preserve only exact image matches here.
-   if(!$c.RuntimeCase -and $app -in $paths -and !(IR-SharedHost $app)){$nets.Add([pscustomobject]@{Value=($d.DestAddress+':'+$d.DestPort);Domain='';Source=('Security#'+$e.RecordId);TimeUtc=$e.TimeUtc;Process=$app;Identity=('PID='+$d.ProcessID);Kind=if($e.Id -eq 5157){'WFP阻止连接'}else{'WFP允许连接'};Assessment='按应用路径关联历史审核；允许不等于TCP握手成功'})}
+  foreach($id in @($guids.Keys|Sort-Object)){
+   foreach($n in $byGuid[$id]){$nets.Add($n)}
+   foreach($e in $events[$id]){
+    $history.Add($e);$d=$e.Data;$proof=$e.Log+'#'+$e.RecordId
+    if($e.Id -eq 11 -and $d.TargetFilename){$files.Add([pscustomobject]@{Path=$d.TargetFilename;Source=$proof;TimeUtc=$e.TimeUtc;Process=$d.Image;Identity=$id;Relation='关联实例写入，内容是否恶意待核实'})}
+    if($e.Id -in @(12,13,14) -and $d.TargetObject){$regs.Add([pscustomobject]@{Location=$d.TargetObject;Value=$d.Details;Source=$proof;TimeUtc=$e.TimeUtc;Process=$d.Image;Identity=$id;Relation='关联实例注册表操作，不能单凭变动认定为驻留'})}
+   }
   }
-  foreach($n in $raw.Investigation.StaticNetwork|Where-Object {$_.Source -in $paths}){$nets.Add([pscustomobject]@{Value=$n.Value;Domain='';Source=$n.Source;TimeUtc='';Process='';Identity='';Kind=$n.Kind;Assessment=$n.Assessment})}
-  foreach($s in $c.Persistence){foreach($n in @(IR-TextIndicators ([string]$s.Command) ($s.Location+' ['+$s.Name+']') '配置字符串')){$nets.Add($n)}}
-  foreach($s in $raw.General.Scripts|Where-Object {$_.Path -in $paths -and $_.Status -eq 'Read'}){foreach($n in @(IR-TextIndicators ([string]$s.Text) $s.Path '脚本内容字符串')){$nets.Add($n)}}
-  $c|Add-Member -NotePropertyName NetworkEvidence -NotePropertyValue @($nets.ToArray()|Sort-Object Kind,Value,Source -Unique) -Force
-  $c|Add-Member -NotePropertyName WrittenFiles -NotePropertyValue $files.ToArray() -Force
-  $c|Add-Member -NotePropertyName RegistryWrites -NotePropertyValue $regs.ToArray() -Force
-  $c|Add-Member -NotePropertyName LinkedEvents -NotePropertyValue $history.ToArray() -Force
+  if(!$historical){
+   $static=New-Object 'Collections.Generic.List[object]'
+   foreach($n in $raw.Investigation.StaticNetwork){if($n.Source -in $paths){$static.Add($n)}}
+   foreach($s in $c.Persistence){if($s){foreach($n in @(IR-TextIndicators ([string]$s.Command) ($s.Location+' ['+$s.Name+']') '配置字符串')){$static.Add($n)}}}
+   foreach($s in $raw.General.Scripts){if($s.Path -in $paths -and $s.Status -eq 'Read'){foreach($n in @(IR-TextIndicators ([string]$s.Text) $s.Path '脚本内容字符串')){$static.Add($n)}}}
+   $seenStatic=@{}
+   foreach($n in $static){
+    if(!$n.Value){continue}
+    $key=@($n.Source,$n.Kind,$n.Value) -join [char]31
+    if($seenStatic.ContainsKey($key)){continue};$seenStatic[$key]=$true
+    $nets.Add([pscustomobject]@{Value=$n.Value;Source=$n.Source;State='Static';TimeUtc='';Process='';Identity='';IdentityMatched=$false;Kind=$n.Kind;Assessment=$n.Assessment;Detail=$n.Assessment;Count=1;FirstUtc='';LastUtc='';Direction='Unknown'})
+   }
+  }
+  $c|Add-Member NetworkEvidence @($nets.ToArray()|Sort-Object @{e={if($_.State -eq 'Static'){1}else{0}}},FirstUtc,Kind,Value,Source) -Force
+  $c|Add-Member WrittenFiles @($files.ToArray()|Sort-Object TimeUtc,Source) -Force
+  $c|Add-Member RegistryWrites @($regs.ToArray()|Sort-Object TimeUtc,Source) -Force
+  $c|Add-Member LinkedEvents @($history.ToArray()|Sort-Object TimeUtc,RecordId) -Force
  }
 }

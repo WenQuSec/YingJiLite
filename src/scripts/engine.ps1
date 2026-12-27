@@ -19,12 +19,14 @@ $cache=@{}; $hashCount=0; $signatureCount=0; $optionalHashCount=0; $optionalSign
 . (Get-IRScript 'investigate.ps1')
 . (Get-IRScript 'runtime.ps1')
 . (Get-IRScript 'network.ps1')
+. (Get-IRScript 'correlation.ps1')
+. (Get-IRScript 'timeline.ps1')
 function HashFile([string]$path) {
  $stream=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
  $sha=[Security.Cryptography.SHA256]::Create()
  try {return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-','')} finally {$sha.Dispose();$stream.Dispose()}
 }
-function Save($name,$value) { [IO.File]::WriteAllText((Join-Path $Output $name), (ConvertTo-Json -InputObject $value -Depth 14), $utf8) }
+function Save($name,$value) { [IO.File]::WriteAllText((Join-Path $Output $name), (ConvertTo-Json -InputObject $value -Depth 18 -Compress), $utf8) }
 function Stage($name,[scriptblock]$block) {
  Write-Information ("采集：$name")
  [IO.File]::AppendAllText((Join-Path $Output 'progress.log'),((Get-Date).ToString('o')+' 开始 '+$name+[Environment]::NewLine),$utf8)
@@ -50,6 +52,7 @@ function Meta([string]$path) {
  if($InputEvidence){$m=[pscustomobject]@{Path=$path;Exists=$null;Size=$null;CreatedUtc='';ModifiedUtc='';SHA256='';Signature='证据未提供';Signer='';Error='离线材料未提供文件元数据；未读取分析电脑上的同名路径'};$cache[$path]=$m;return $m}
  $m=[ordered]@{Path=$path;Exists=$false;Size=0;CreatedUtc='';ModifiedUtc='';SHA256='';Signature='未检查';Signer='';Error=''}
  try {
+  if($path -notmatch '^[A-Za-z]:\\' -or [IO.DriveInfo]::new($path.Substring(0,3)).DriveType -ne 'Fixed'){throw '跳过非本地固定磁盘或无法归一化的引用'}
   $fi=Get-Item -LiteralPath $path -Force -ErrorAction Stop
   if($fi.PSIsContainer){return $null}
   Initialize-IRFileProbe;$physical=[YingJiFile.Probe]::Canonical($path)
@@ -71,6 +74,7 @@ function Verify-IRCriticalTargets($raw) {
  foreach($p in $paths){$script:criticalTargets[$p]=$true}
  $timer=[Diagnostics.Stopwatch]::StartNew();$checked=0
  foreach($p in $paths){if($timer.Elapsed.TotalSeconds -ge 180){break};$null=Meta $p;$checked++}
+ if($checked -lt $paths.Count){Gap '关键验证预算' ('本轮完成 '+$checked+' / '+$paths.Count+' 个目标')}
  Gap '关键对象验证' ('启动配置、当前映像、全部实际加载模块及崩溃模块不受普通文件数量预算挤占；目标='+$paths.Count+'，完成='+$checked+'，耗时秒='+[math]::Round($timer.Elapsed.TotalSeconds,2)+'；180秒上限，剩余对象仍为未知。')
 }
 function Finding($severity,$title,$source,$target,$detail,$action) {
@@ -103,7 +107,7 @@ if($InputEvidence){
  foreach($c in $raw.Coverage){$coverage.Add($c)}
 }else{
  $admin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
- $hostinfo=[pscustomobject]@{Computer=$env:COMPUTERNAME;User=[Security.Principal.WindowsIdentity]::GetCurrent().Name;Admin=$admin;OS=[Environment]::OSVersion.VersionString;TimeUtc=$started.ToUniversalTime().ToString('o');TimeZone=[TimeZoneInfo]::Local.Id;SystemRoot=$env:SystemRoot;Version='1.13';Mode='现场只读取证';CollectorPath=$IRLauncher}
+ $hostinfo=[pscustomobject]@{Computer=$env:COMPUTERNAME;User=[Security.Principal.WindowsIdentity]::GetCurrent().Name;Admin=$admin;OS=[Environment]::OSVersion.VersionString;TimeUtc=$started.ToUniversalTime().ToString('o');TimeZone=[TimeZoneInfo]::Local.Id;SystemRoot=$env:SystemRoot;Version='2.0';Mode='现场只读取证';CollectorPath=$IRLauncher}
  if(!$admin){Gap '权限' '非管理员：其他用户进程、Security日志、部分模块/注册表/服务可能不可读。建议管理员重跑。'}
  Initialize-MemoryReader
  $debugPrivilege=[YingJiMemory.Reader]::EnableDebugPrivilege()
@@ -113,7 +117,7 @@ if($InputEvidence){
  $networkObservation=if($networkCapture.Count){$networkCapture[0]}else{$null}
  $processes=Stage '观察后进程身份' {Get-CimInstance Win32_Process | ForEach-Object {[pscustomobject]@{Pid=$_.ProcessId;ParentPid=$_.ParentProcessId;Name=$_.Name;Path=$_.ExecutablePath;Command=$_.CommandLine;StartUtc=if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('o')}else{''}}}}
  $networkPids=@($networkObservation.Connections.Pid)+@($networkObservation.DNSEvents|ForEach-Object {$i=Resolve-IRDNSIdentity $_ $networkObservation;if($i.IdentityMatched){[int]$i.Pid}})
- $tcp=Stage 'TCP连接' {Get-NetTCPConnection | Select-Object @{n='Pid';e={$_.OwningProcess}},LocalAddress,LocalPort,RemoteAddress,RemotePort,@{n='State';e={[string]$_.State}}}
+ $tcp=Stage 'TCP连接' {$captured=[datetime]::UtcNow.ToString('o');Get-NetTCPConnection | Select-Object @{n='TimeUtc';e={$captured}},@{n='Pid';e={$_.OwningProcess}},LocalAddress,LocalPort,RemoteAddress,RemotePort,@{n='State';e={[string]$_.State}}}
  $udp=Stage 'UDP端点' {Get-NetUDPEndpoint | Select-Object @{n='Pid';e={$_.OwningProcess}},LocalAddress,LocalPort}
  $dns=Stage 'DNS缓存' {Get-DnsClientCache | Select-Object Entry,Data,Type,TimeToLive}
  $services=Stage '服务' {Get-CimInstance Win32_Service | Select-Object Name,DisplayName,PathName,StartMode,StartName,State,ProcessId}
@@ -133,7 +137,7 @@ if($InputEvidence){
   RegValues 'Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager' @('BootExecute') 'BootExecute'
   foreach($s in $services){RegValues "Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\$($s.Name)\Parameters" @('ServiceDll') 'ServiceDll'}
  }
- $tasks=Stage '计划任务' {$taskBudget=0;foreach($t in Get-ScheduledTask){$storage=Get-IRTaskStorage $t;foreach($a in $t.Actions){$ti=$null;$err='';if((WritableHint $a.Execute) -and $taskBudget -lt 80){$taskBudget++;try{$ti=$t|Get-ScheduledTaskInfo}catch{$err=$_.Exception.Message}};[pscustomobject]@{Kind='Task';Location=$t.TaskPath+$t.TaskName;Name=$t.TaskName;TaskFile=$storage.TaskFile;RegistryTree=$storage.Tree;RegistryTask=$storage.IdKey;TaskGuid=$storage.Guid;Command=($a.Execute+' '+$a.Arguments).Trim();Path=(PathOf $a.Execute);Enabled=([string]$t.State -ne 'Disabled');Principal=$t.Principal.UserId;State=[string]$t.State;RunLevel=[string]$t.Principal.RunLevel;Triggers=(@($t.Triggers|ForEach-Object {$_.CimClass.CimClassName}) -join ',');LastRunUtc=if($ti -and $ti.LastRunTime){$ti.LastRunTime.ToUniversalTime().ToString('o')}else{''};LastResult=if($ti){[string]$ti.LastTaskResult}else{''};Extra=('WorkingDirectory='+$a.WorkingDirectory+';RunLevel='+$t.Principal.RunLevel+';InfoError='+$err)}}}}
+ $tasks=Stage '计划任务' {$taskBudget=0;foreach($t in Get-ScheduledTask){$storage=Get-IRTaskStorage $t;foreach($a in $t.Actions){$ti=$null;$err='';if((WritableHint $a.Execute) -and $taskBudget -lt 80){$taskBudget++;try{$ti=$t|Get-ScheduledTaskInfo}catch{$err=$_.Exception.Message}};[pscustomobject]@{Kind='Task';ClassId=[string]$a.ClassId;Location=$t.TaskPath+$t.TaskName;Name=$t.TaskName;TaskFile=$storage.TaskFile;RegistryTree=$storage.Tree;RegistryTask=$storage.IdKey;TaskGuid=$storage.Guid;Command=($a.Execute+' '+$a.Arguments).Trim();Path=(PathOf $a.Execute);Enabled=([string]$t.State -ne 'Disabled');Principal=$t.Principal.UserId;State=[string]$t.State;RunLevel=[string]$t.Principal.RunLevel;Triggers=(@($t.Triggers|ForEach-Object {$_.CimClass.CimClassName}) -join ',');LastRunUtc=if($ti -and $ti.LastRunTime){$ti.LastRunTime.ToUniversalTime().ToString('o')}else{''};LastResult=if($ti){[string]$ti.LastTaskResult}else{''};Extra=('WorkingDirectory='+$a.WorkingDirectory+';RunLevel='+$t.Principal.RunLevel+';InfoError='+$err)}}}}
  $startup=Stage '启动目录' {
   $dirs=@("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp")
   foreach($p in Get-CimInstance Win32_UserProfile){if($p.LocalPath){$dirs+=($p.LocalPath+'\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup')}}
@@ -155,9 +159,14 @@ if($InputEvidence){
  $exclusions=Stage 'Defender排除项' {Get-MpPreference | Select-Object ExclusionPath,ExclusionProcess,ExclusionExtension,DisableRealtimeMonitoring}
  $detections=Stage 'Defender历史告警' {Get-MpThreatDetection | Select-Object ThreatID,InitialDetectionTime,LastThreatStatusChangeTime,Resources,ActionSuccess,CurrentThreatExecutionStatusID}
  $events=@()
- $events+=Stage 'Sysmon日志' {EventRows 'Microsoft-Windows-Sysmon/Operational' @(1,7,8,10,11,12,13,14,19,20,21,25)}
+ $events+=Stage 'Sysmon日志' {EventRows 'Microsoft-Windows-Sysmon/Operational' @(1,8,19,20,21,25)}
+ $events+=Stage 'Sysmon文件与注册表' {EventRows 'Microsoft-Windows-Sysmon/Operational' @(11,12,13,14)}
+ $events+=Stage 'Sysmon模块' {EventRows 'Microsoft-Windows-Sysmon/Operational' @(7,10)}
  $events+=Stage 'Sysmon网络日志' {EventRows 'Microsoft-Windows-Sysmon/Operational' @(3,22)}
- $events+=Stage 'Security日志' {EventRows 'Security' @(4624,4625,4672,4688,4697,4698,4702,4720,4722,4732,1102)}
+ $events+=Stage 'Security日志' {EventRows 'Security' @(4624,4625,4672,4697,4698,4702,4720,4722,4732,1102)}
+ $events+=Stage '进程创建审核' {EventRows 'Security' @(4688)}
+ $auditStarts=@($events|Where-Object {$_.Log -eq 'Security' -and $_.Id -eq 4688})
+ if($auditStarts.Count -and !@($auditStarts|Where-Object {$_.Data.CommandLine}).Count){Gap '历史命令行' '进程创建事件均未包含命令行，历史参数无法评估。'}
  $events+=Stage '网络允许日志' {EventRows 'Security' @(5156)}
  $events+=Stage '网络阻止日志' {EventRows 'Security' @(5157,5152,5153)}
  $events+=Stage 'DNS查询历史' {EventRows 'Microsoft-Windows-DNS-Client/Operational' @(3006,3008,3010,3011,3018,3019)}
@@ -178,7 +187,7 @@ if($InputEvidence){
    try {$children=@(Get-ChildItem -LiteralPath $d -Force -ErrorAction Stop)}catch{Gap ('目录 '+$d) $_.Exception.Message;continue}
    foreach($f in $children){
     if($f.Attributes -band [IO.FileAttributes]::ReparsePoint){continue}
-    if($f.PSIsContainer){if($depth -lt 2){$queue.Enqueue(@($f.FullName,$depth+1))};continue}
+    if($f.PSIsContainer){if($depth -lt 2){$queue.Enqueue(@($f.FullName,($depth+1)))};continue}
     if($f.Extension -match '^\.(exe|dll|sys|ps1|vbs|js|hta|bat|cmd|lnk|scr)$' -and $f.LastWriteTime -gt (Get-Date).AddHours(-$Hours)){
      [pscustomobject]@{Path=$f.FullName;Size=$f.Length;CreatedUtc=$f.CreationTimeUtc.ToString('o');ModifiedUtc=$f.LastWriteTimeUtc.ToString('o')};$count++;if($count -ge $MaxFiles){break}
     }
@@ -190,12 +199,9 @@ if($InputEvidence){
  foreach($s in $services){$persist+=[pscustomobject]@{Kind='Service';Location=('HKLM\SYSTEM\CurrentControlSet\Services\'+$s.Name);Name=$s.Name;Command=$s.PathName;Path=(PathOf $s.PathName);Enabled=($s.StartMode -ne 'Disabled');Principal=$s.StartName;State=$s.State;Pid=$s.ProcessId;StartMode=$s.StartMode;Extra=('StartMode='+$s.StartMode+';State='+$s.State+';PID='+$s.ProcessId)}}
  foreach($d in $drivers){$persist+=[pscustomobject]@{Kind='Driver';Location=('HKLM\SYSTEM\CurrentControlSet\Services\'+$d.Name);Name=$d.Name;Command=$d.PathName;Path=(PathOf $d.PathName);Enabled=($d.StartMode -ne 'Disabled');Principal='内核态';Extra=('State='+$d.State+';StartMode='+$d.StartMode)}}
  $extra=Stage '扩展驻留注册表与COM' {Get-IRExtraPersistence}
- foreach($s in $extra){
-  $old=@($persist|Where-Object {$_.Kind -eq $s.Kind -and $_.Name -eq $s.Name -and ($s.Kind -in @('Service','Driver') -or $_.Location -eq $s.Location)})
-  if($old.Count){foreach($o in $old){foreach($key in @('Path','Extra','Enabled','Principal','StartMode','ServiceName','RegistryStart','RegistryType')){if($null -ne $s.$key){$o|Add-Member -NotePropertyName $key -NotePropertyValue $s.$key -Force}}}}else{$persist+=@($s)}
- }
+ $persist=@(Join-IRConfiguration $persist $extra)
  foreach($w in $wmi|Where-Object {$_.Class -match 'EventConsumer'}){
-  $bindings=@($wmi|Where-Object {$_.Class -eq '__FilterToConsumerBinding' -and $_.Consumer -like ('*'+$w.Name+'*')})
+  $bindings=@($wmi|Where-Object {$_.Class -eq '__FilterToConsumerBinding' -and $w.Name -and [string]$_.Consumer -match ('(?i)Name\s*=\s*["'']?'+[regex]::Escape($w.Name)+'["'']?\s*$')})
   $persist+=[pscustomobject]@{Kind='WMI';Location=$w.Path;Name=$w.Name;Command=([string]$w.Command+' '+[string]$w.Script).Trim();Path=(PathOf $w.Command);Enabled=($bindings.Count -gt 0);Principal='WMI消费者上下文';Extra=($bindings|ConvertTo-Json -Depth 4 -Compress)}
  }
  $packages=@() # Installer discovery is not part of automatic incident response.
@@ -211,9 +217,10 @@ if($InputEvidence){
  $raw|Add-Member -NotePropertyName Runtime -NotePropertyValue $(if($runtime.Count){$runtime[0]}else{$null}) -Force
  $raw | Add-Member -NotePropertyName Files -NotePropertyValue @($cache.Values) -Force
  $raw.Coverage=$coverage.ToArray()
- Save 'evidence.json' $raw
 }
 Write-Output '研判：关联文件、进程、网络、持久化与日志'
+$traceIndex=New-IRTraceIndex $raw
+$verifiedTcp=@(Get-IRVerifiedConnections $raw)
 if($InputEvidence -and $raw.Files){foreach($m in $raw.Files){$cache[$m.Path]=$m}}
 if($InputEvidence -and !$raw.General){Gap '自动追查目标' '旧证据未包含目标目录及脚本内容；回放不读取分析电脑。'}
 $ioc=@{SHA256=@();IP=@();Domain=@()}
@@ -234,14 +241,14 @@ foreach($p in $raw.Processes){
  if($parent -and $parent.StartUtc -and $p.StartUtc -and [datetime]$parent.StartUtc -le [datetime]$p.StartUtc){Edge ("PID $($parent.Pid) $($parent.Name)") ("PID $($p.Pid) $($p.Name)") '父子进程候选' "快照 PPID=$($p.ParentPid)，父进程启动不晚于子进程；PID重用仍可能发生" '候选关联'}
  if($p.Path){Edge $p.Path ("PID $($p.Pid) $($p.Name)") '映像路径' 'Win32_Process.ExecutablePath' '采集事实'}
  if($m -and $m.Exists -and (WritableHint $p.Path) -and $m.Signature -in @('NotSigned','HashMismatch','NotTrusted') -and $p.Path -ne $IRLauncher){Finding '中' '用户可写位置的未验证签名进程' ("进程 PID=$($p.Pid)") $p.Path ("签名=$($m.Signature); 命令=$($p.Command)") '核对安装来源、哈希和业务用途；未签名本身不能定性。'}
- if($p.Command -match '(?i)(stratum\+tcp|stratum\+ssl|--donate-level|--coin\s+monero|xmrig)'){Finding '高' '挖矿协议/参数线索' ("进程 PID=$($p.Pid)") $p.Path $p.Command '确认是否授权挖矿；关联连接、启动项及父进程追查投放源。'}
- if($p.Command -match '(?i)(-(enc|encodedcommand)\s+[A-Za-z0-9+/=]{20,}|DownloadString\s*\(|FromBase64String\s*\(|https?://.+\.(hta|ps1)\b)'){Finding '高' '脚本下载/编码执行线索' ("进程 PID=$($p.Pid)") $p.Path $p.Command '保全命令行和4104/Sysmon日志；授权运维也可能命中。'}
+ $signal=Get-IRBehavior $p.Command $p.Path ''
+ if($signal){Finding '高' $signal ('进程 PID='+$p.Pid) $p.Path $p.Command '核实授权用途、原始命令行与上游进程，单条参数不代表已确认感染。'}
   if($parent -and $parent.StartUtc -and $p.StartUtc -and [datetime]$parent.StartUtc -le [datetime]$p.StartUtc -and $parent.Name -match '^(winword|excel|outlook|powerpnt)\.exe$' -and $p.Name -match '^(powershell|pwsh|cmd|mshta|wscript|cscript)\.exe$'){Finding '高' 'Office拉起脚本解释器候选' ("进程 PID=$($p.Pid); 父进程=$($parent.Pid)") $p.Path $p.Command '结合ProcessGuid与文档来源核实钓鱼入口；快照父PID不足以单独确认攻击。'}
 }
 foreach($c in $raw.TCP){
  $p=$pmap[[string]$c.Pid]
- if($p){Edge ("PID $($p.Pid) $($p.Name)") ("$($c.RemoteAddress):$($c.RemotePort)") 'TCP端点' ("状态=$($c.State);本地=$($c.LocalAddress):$($c.LocalPort);采集时PID对应，存在快照竞态") '快照关联'}
- if($c.RemoteAddress -in $ioc.IP){Finding '高' '自定义IP IOC命中' ("TCP PID=$($c.Pid)") $c.RemoteAddress ("端口=$($c.RemotePort);状态=$($c.State)") '核实IOC时效性和归属；不能仅凭IP认定感染。'}
+ if($p -and (Test-IRCurrentConnection $c $p $raw)){Edge ("PID $($p.Pid) $($p.Name)") ("$($c.RemoteAddress):$($c.RemotePort)") 'TCP端点' ("状态=$($c.State);本地=$($c.LocalAddress):$($c.LocalPort);采集时PID对应，存在快照竞态") '快照关联'}
+ if($c.RemoteAddress -in $ioc.IP){Finding '高' '自定义IP IOC命中' ('TCP 端点，采样编号 '+$c.Pid) $c.RemoteAddress ("端口=$($c.RemotePort);状态=$($c.State)") '核实IOC时效性和归属；不能仅凭IP认定感染。'}
 }
 foreach($s in $raw.Persistence){
  $m=Meta $s.Path
@@ -282,11 +289,12 @@ foreach($e in $raw.Events){
   if($e.Id -eq 7){Edge ([string]$d.ProcessGuid+' '+$d.Image) $d.ImageLoaded '历史模块加载' $proof '事件事实'}
    if($e.Id -in @(8,25)){Finding '高' '远程线程/进程篡改事件' $proof $(if($e.Id -eq 25){$d.Image}else{$d.TargetImage}) (ConvertTo-Json $d -Compress) '授权调试、安全软件也可能命中，结合源/目标路径、签名与GUID核实。'}
  }
- if($e.Id -in @(1102,104,5001)){Finding '高' '审计/防护变化事件' $proof '' (ConvertTo-Json $d -Compress) '核对运维窗口；单独的清日志/防护关闭事件不足以认定入侵。'}
+ if(($e.Log -eq 'Security' -and $e.Id -eq 1102) -or ($e.Log -eq 'System' -and $e.Id -eq 104) -or ($e.Log -match 'Windows Defender' -and $e.Id -eq 5001)){Finding '高' '审计/防护变化事件' $proof '' (ConvertTo-Json $d -Compress) '核对运维窗口；单独的清日志/防护关闭事件不足以认定入侵。'}
  if($e.Id -eq 4624 -and [string]$d.LogonType -in @('3','10')){Edge $d.IpAddress ($d.TargetDomainName+'\'+$d.TargetUserName) ('登录类型 '+$d.LogonType) $proof '登录事实，不证明横向入侵'}
  if($e.Id -in @(4697,4698,4702,4720,4732,7045)){Finding '低' '账户/任务/服务变更记录' $proof '' (ConvertTo-Json $d -Compress) '按时间窗口和操作者核实是否授权变更；与落地、执行证据互证。'}
  if($e.Id -eq 4104 -and (IR-ScriptExecutionSignal $d.ScriptBlockText $d.Path)){Finding '中' '历史脚本下载/挖矿线索' $proof $d.Path $d.ScriptBlockText '语法树含实际命令调用，非仅字符串提及；可能是授权运维，片段日志仍不证明执行成功。'}
 }
+Add-IRHistoricalFindings $raw $traceIndex
 foreach($r in $raw.RecentFiles){
  $matchesPersist=@($raw.Persistence|Where-Object {$_.Path -and $_.Path -eq $r.Path})
  $matchesProcess=@($raw.Processes|Where-Object {$_.Path -and $_.Path -eq $r.Path})
@@ -302,22 +310,22 @@ Gap '检测边界' '不进行杀毒/删除/隔离/结束进程/服务变更；�
 Gap '文件验证预算' "关键启动/加载对象独立180秒验证；可选磁盘候选最多1600哈希/2000验签，单文件512MB。实际哈希 $hashCount、验签 $signatureCount。短路径别名按同一物理路径缓存。未检查/UnknownError 不等于无签名；文件读取与进程快照存在竞态。"
 $result=[pscustomobject]@{Host=$raw.Host;DurationSeconds=[math]::Round(((Get-Date)-$started).TotalSeconds,2);Findings=$findings.ToArray();Edges=$edges.ToArray();Files=@($cache.Values);Coverage=$coverage.ToArray();Summary='自动关联取证报告；所有启发式命中需人工核实，不构成全机无感染证明。';InputEvidence=$InputEvidence}
 $runtimeCases=@(Get-IRRuntimeCases $raw @($cache.Values))
-$generalCases=@($runtimeCases)+@(Get-GeneralCases $raw @($cache.Values)|Where-Object {$_.Target -notin $runtimeCases.Target})
+$generalCases=@($runtimeCases)+@(Get-GeneralCases $raw @($cache.Values))
 $result|Add-Member -NotePropertyName GeneralCases -NotePropertyValue $generalCases
 $result|Add-Member -NotePropertyName TransientExecutions -NotePropertyValue $transient
-Save 'analysis.json' $result
 $raw | Add-Member -NotePropertyName Files -NotePropertyValue @($cache.Values) -Force
 $raw | Add-Member -NotePropertyName Coverage -NotePropertyValue $coverage.ToArray() -Force
 Save 'evidence.json' $raw
+Save 'analysis.json' $result
 $triage=& (Get-IRScript 'triage.ps1') -RawEvidence $raw -Analysis $result -Output $Output -Live:(!$InputEvidence)
-Add-IRCaseEvidence $triage.Cases $raw
+Save 'chains.json' @(Get-IRChainSummary $triage)
 Save 'response-plan.json' $triage
 $network=Get-IRIndependentNetwork $raw
 $network|Add-Member Pivots @(Get-IRNetworkPivots $raw $network)
 $network|Add-Member CaseEvidence @($triage.Cases|ForEach-Object {[pscustomobject]@{Case=$_.Id;Target=$_.Target;Network=$_.NetworkEvidence}})
 Save 'network-evidence.json' $network
 Save 'persistence-pivots.json' @($raw.General.PersistencePivots|Where-Object {$_})
-& (Get-IRScript 'report.ps1') -RawEvidence $raw -Analysis $result -Output $Output -Hours $Hours
+& (Get-IRScript 'report.ps1') -RawEvidence $raw -Analysis $result -Output $Output -Hours $Hours -Plan $triage -Network $network
 $manifest=@(Get-ChildItem -LiteralPath $Output -File|Where-Object Name -ne 'manifest.json'|ForEach-Object {[pscustomobject]@{Name=$_.Name;Size=$_.Length;SHA256=(HashFile $_.FullName)}})
 Save 'manifest.json' $manifest
 Write-Output "完成：$Output\report.html"

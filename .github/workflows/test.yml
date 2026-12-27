@@ -1,22 +1,58 @@
-name: Windows build and synthetic evidence test
-on: [push, pull_request, workflow_dispatch]
+name: Windows build and evidence tests
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   test:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          clean: false
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Build single EXE
         shell: powershell
         run: .\build.ps1 -Destination "$env:RUNNER_TEMP\YingJiLite-build"
-      - name: Test synthetic evidence
+      - name: Test synthetic evidence and collector boundaries
         shell: powershell
-        run: .\tests\smoke.ps1 -Binary "$env:RUNNER_TEMP\YingJiLite-build\YingJiLite.exe" -Output "$env:RUNNER_TEMP\YingJiLite-test"
+        run: |
+          $app = "$env:RUNNER_TEMP\YingJiLite-build\YingJiLite.exe"
+          .\tests\smoke.ps1 -Binary $app -Output "$env:RUNNER_TEMP\YingJiLite-smoke"
+          .\tests\collection.ps1 -Binary $app -Work "$env:RUNNER_TEMP\YingJiLite-scope"
+          .\tests\regression.ps1 -Binary $app -Output "$env:RUNNER_TEMP\YingJiLite-regression"
+      - name: Run the CLI on a clean Windows host (aggregate counts only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'WenQuSec/YingJiLite'
+        shell: powershell
+        run: .\tests\windows-host.ps1 -Binary "$env:RUNNER_TEMP\YingJiLite-build\YingJiLite.exe" -Output "$env:RUNNER_TEMP\YingJiLite-host"
       - uses: actions/upload-artifact@v4
         with:
           name: YingJiLite-Windows-x64
           path: ${{ runner.temp }}/YingJiLite-build/YingJiLite.exe
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'WenQuSec/YingJiLite'
+    needs: test
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: YingJiLite-Windows-x64
+      - name: Publish the verified tag without replacing any earlier release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          sha256sum YingJiLite.exe | tee SHA256SUMS.txt
+          gh release create "$TAG" YingJiLite.exe SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --title "应急轻 YingJiLite $TAG · Windows x64" --notes "单 EXE，只读取证。按进程实例还原历史行为、文件写入、启动配置和通信记录，分别展示风险与采集缺口。下载 YingJiLite.exe 即可运行。请保管好本地报告，启发式线索需要人工核实。SHA-256 见附件。"

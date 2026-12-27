@@ -17,6 +17,10 @@ using System.Windows.Markup;
 using System.Windows.Interop;
 using Microsoft.Win32;
 
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyProduct("应急轻 YingJiLite")]
+[assembly: AssemblyCompany("问渠安全实验室 WenQuSec")]
 class YingJi : Window {
     Grid screen;
     Button scan,report,folder;
@@ -29,7 +33,7 @@ class YingJi : Window {
     Dictionary<string,object> icons;
     const double DesignWidth=734,DesignHeight=876;
     public YingJi(){
-        Title="应急·轻 1.13 | 问渠安全实验室";
+        Title="应急·轻 2.0 | 问渠安全实验室";
         ResizeMode=ResizeMode.CanMinimize;WindowStyle=WindowStyle.None;AllowsTransparency=true;
         Background=Brushes.Transparent;WindowStartupLocation=WindowStartupLocation.CenterScreen;
         screen=(Grid)XamlReader.Parse(ReadResource("Ui.xaml"));
@@ -90,7 +94,7 @@ class YingJi : Window {
     internal static string DefaultRoot(){return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),"应急轻报告");}
     async Task Scan(){
         running=true;scan.IsEnabled=window.IsEnabled=report.IsEnabled=folder.IsEnabled=false;progress.Visibility=Visibility.Visible;progress.IsIndeterminate=true;
-        status.Text="正在检查";status.Foreground=new SolidColorBrush(Color.FromRgb(24,48,68));statusHint.Text="采集文件、持久化与网络证据，通常数分钟。";log.AppendText(Environment.NewLine+"—— 开始新一轮取证 ——"+Environment.NewLine);
+        status.Text="正在检查";status.Foreground=new SolidColorBrush(Color.FromRgb(24,48,68));statusHint.Text="正在核对进程、落地文件、启动配置和通信证据。";log.AppendText(Environment.NewLine+"—— 开始新一轮取证 ——"+Environment.NewLine);
         try{
             lastOutput=NewOutput(DefaultRoot());outputText.Text=Path.GetFileName(lastOutput);outputText.ToolTip=lastOutput;
             int hours=new int[]{24,72,168}[window.SelectedIndex];

@@ -121,19 +121,19 @@ function Get-GeneralCases($raw,$files) {
  function AddCase($kind,$target,$reason,$severity,$hostPath,$source,$pidOnly=0) {
   if(!$target){return};$key=$kind+'|'+$target+'|'+$pidOnly
   if($mapCases.ContainsKey($key)){return};$mapCases[$key]=$true
-  $related=@($refs|Where-Object {$_.Path -eq $target -or ($hostPath -and $_.Path -eq $hostPath)})
+  $related=@($refs|Where-Object {!(IR-SharedHost $_.Path) -and ($_.Path -eq $target -or ($hostPath -and $_.Path -eq $hostPath))})
   $persist=@($raw.Persistence|Where-Object {$s=$_;@($related|Where-Object {$_.Kind -eq $s.Kind -and $_.Location -eq $s.Location -and $_.Name -eq $s.Name}).Count})
-  $pids=@($raw.Modules|Where-Object Path -eq $target|ForEach-Object {$_.Pid})
+  $pids=@($raw.Modules|Where-Object {$_.Path -eq $target -and $_.IdentityMatched -ne $false}|ForEach-Object {$_.Pid})
   $processes=@($raw.Processes|Where-Object {if($pidOnly){$_.Pid -eq $pidOnly}else{($_.Path -eq $target -and !(IR-SharedHost $target)) -or $_.Pid -in $pids -or ($hostPath -and $_.Path -eq $hostPath -and !(IR-SharedHost $hostPath))}})
   $paths=@($target);if($hostPath){$paths+=$hostPath}
   $objects=@();if($map[$target] -and $map[$target].Exists -and !(IR-SharedHost $target) -and $kind -ne '系统工具异常外联'){$objects+=@{Type='File';Location=$target;Name='';Extra=('SHA256='+$map[$target].SHA256);Decision='已定位的可疑文件；保全后核实恶意性，由人工决定处置。'}}
   foreach($s in $persist){$objects+=@{Type=$s.Kind;Location=$s.Location;Name=$s.Name;Extra=$s.Command;Decision='配置引用关系已确定；只处置经确认恶意的精确对象。'}}
-  $history=@($raw.Events|Where-Object {($_.Log -eq 'System' -and $_.Id -eq 7045 -and $_.Data.ServiceName -in $persist.Name) -or ($_.Log -match 'Sysmon' -and ($_.Data.Image -in $paths -or $_.Data.TargetFilename -eq $target -or $_.Data.ImageLoaded -eq $target))}|Sort-Object TimeUtc|Select-Object -First 30)
+  $history=@($raw.Events|Where-Object {($_.Log -eq 'System' -and $_.Id -eq 7045 -and $_.Data.ServiceName -in $persist.Name)}|Sort-Object TimeUtc|Select-Object -First 30)
   $proof=@($source);foreach($s in $persist){$proof+=($s.Kind+' '+$s.Location+' ['+$s.Name+'] → '+$s.Command)}
   if($hostPath){$proof+=('磁盘宿主 '+$hostPath+' 的静态导入表引用同目录DLL '+$target+'；尚不证明执行或启动配置存在')}
   foreach($p in $processes){$proof+=('当前 PID '+$p.Pid+' | '+$p.Path+' | 启动 '+$p.StartUtc)}
   $missing=@();if(!$persist.Count){$missing+='未找到直接关联的驻留配置'};if(!$history.Count){$missing+='没有关联历史事件，入口和投放者未知'}
-  $result.Add([pscustomobject]@{Id='';Kind=$kind;Target=$target;EvidenceRank=$(if($kind -match '编码|签名'){80}elseif($persist.Count){75}else{50});Severity=$severity;ContextOnly=$false;Verdict='异常依据已列出；恶意性待确认';State=if($processes.Count){'有关联运行实例'}else{'配置或磁盘证据；未确认正在运行'};Trigger=@($reason);EvidenceIds=@();AutoInvestigation=$true;Proof=$proof;Processes=$processes;Files=@($paths|ForEach-Object {if($map[$_]){$map[$_]}});Persistence=$persist;Connections=@($raw.TCP|Where-Object {$_.Pid -in $processes.Pid -and $_.State -eq 'Established'});HistoryEvents=$history;ManualObjects=$objects;Verification=@();MissingEvidence=$missing;Containment='按本卡片精确对象核查和保全；确认恶意后人工隔离、处置。';ExitCriteria='人工处置后复扫，逐项核对相关启动配置、文件与运行实例；历史告警不会因处置成功自动消失。'})
+  $result.Add([pscustomobject]@{Id='';Kind=$kind;Target=$target;EvidenceRank=$(if($kind -match '编码|签名'){80}elseif($persist.Count){75}else{50});Severity=$severity;ContextOnly=$false;Verdict='异常依据已列出；恶意性待确认';State=if($processes.Count){'有关联运行实例'}else{'配置或磁盘证据；未确认正在运行'};Trigger=@($reason);EvidenceIds=@();AutoInvestigation=$true;Proof=$proof;Processes=$processes;Files=@($paths|ForEach-Object {if($map[$_]){$map[$_]}});Persistence=$persist;Connections=@($verifiedTcp|Where-Object {$_.Pid -in $processes.Pid -and $_.State -eq 'Established'});HistoryEvents=$history;ManualObjects=$objects;Verification=@();MissingEvidence=$missing;Containment='按本卡片精确对象核查和保全；确认恶意后人工隔离、处置。';ExitCriteria='人工处置后复扫，逐项核对相关启动配置、文件与运行实例；历史告警不会因处置成功自动消失。'})
  }
  $mapCases=@{}
  foreach($r in $refs|Where-Object Kind -eq 'Detection'){
@@ -186,7 +186,7 @@ function Get-GeneralCases($raw,$files) {
  }
  foreach($p in $raw.Processes){
   if(!$p.Path){continue}
-  $connections=@($raw.TCP|Where-Object {$_.Pid -eq $p.Pid -and $_.State -eq 'Established' -and (IR-PublicAddress $_.RemoteAddress)})
+  $connections=@($verifiedTcp|Where-Object {$_.Pid -eq $p.Pid -and $_.State -eq 'Established' -and (IR-PublicAddress $_.RemoteAddress)})
   if(!$connections.Count){continue};$m=$map[$p.Path]
   $role=if($m.OriginalFilename){[IO.Path]::GetFileName([string]$m.OriginalFilename)}else{$p.Name}
   if($role -match '^(?i)(ipconfig|whoami|hostname|conhost|vssvc)\.exe$'){
@@ -206,7 +206,7 @@ function IR-ScriptExecutionSignal([string]$text,[string]$path) {
  foreach($cmd in $commands){if($cmd.Extent.Text -match '(?i)(?:^|\s)(--url|-o)\s+[''"\s]*stratum\+(tcp|ssl)://'){return $true}}
  return $false
 }
-function IR-SharedHost([string]$p){return [IO.Path]::GetFileName($p) -match '^(?i)(powershell|pwsh|cmd|rundll32|regsvr32|mshta|wscript|cscript|svchost|dllhost|ipconfig|whoami|hostname|conhost|vssvc)\.exe$'}
+function IR-SharedHost([string]$p){return ($p -replace '^.*[\\/]','') -match '^(?i)(powershell|pwsh|cmd|rundll32|regsvr32|mshta|wscript|cscript|svchost|dllhost|ipconfig|whoami|hostname|conhost|vssvc|msiexec|regasm|python|pythonw|java|javaw|node|mmc|dotnet|installutil|msbuild)\.exe$'}
 function IR-PublicAddress([string]$s){
  $ip=$null;if(![Net.IPAddress]::TryParse($s,[ref]$ip)){return $false};if([Net.IPAddress]::IsLoopback($ip)){return $false}
  if($ip.IsIPv4MappedToIPv6){return IR-PublicAddress ($ip.MapToIPv4().ToString())}
